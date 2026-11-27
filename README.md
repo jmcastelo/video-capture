@@ -1,0 +1,59 @@
+# VHS Capture
+
+A small Qt GUI for digitising VHS tapes. The capture chain is:
+
+VCR → StarTech VID2HDCON (composite/S-Video → HDMI) → Elgato Cam Link 4K (USB) → this app
+
+It shows a live preview with sound and records to Matroska (`.mkv`) with GPU encoding (VA-API,
+HEVC by default). Recording starts and stops without interrupting the preview. It can stop
+automatically when the tape ends.
+
+## Converter settings (PAL tapes)
+
+- **Mode** switch (side) → **HD**. PC mode only outputs 60 Hz, which adds judder to 50 Hz PAL video.
+- **Resolution** switch (back) → **480P / 576P**. The Cam Link then receives 720×576 at 50 fps,
+  PAL's native frame size and rate. The app records with a 4:3 aspect flag.
+
+After moving a switch, press **Refresh** in the app. The Cam Link re-connects and the app reads
+the new mode from it.
+
+## Setup
+
+System packages (Arch):
+
+    sudo pacman -S --needed gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugin-va \
+        gst-libav gst-plugin-pipewire gobject-introspection cairo meson ninja pkgconf v4l-utils
+    # optional: lets the app write the tape label into the file's title
+    sudo pacman -S mkvtoolnix-cli
+
+Python environment:
+
+    python -m venv .venv
+    .venv/bin/pip install -r requirements.txt
+
+## Run
+
+    source .venv/bin/activate
+    python -m video_capture
+
+Ctrl+R starts or stops recording. Files are named `YYYY-MM-DD_<tape-label>.mkv`. An existing file
+is never overwritten; a `_2`, `_3`, … suffix is added instead.
+
+## Auto-stop
+
+- **Time limit**: stop after HH:MM (`00:00` = off).
+- **End of tape**: stop when the picture has been blank for the hold time (30 s by default) **and**
+  the audio is silent. A picture counts as blank when its luma variance is below the threshold;
+  a blue screen is 0 and tape content is typically 0.02–0.06. Detection only starts after
+  real picture content has appeared, so blank leader at the start of a tape doesn't trigger it.
+  The *Live* readout shows the current values to help with tuning.
+- Recording also stops if free disk space drops below 1 GB.
+
+## Layout
+
+- `video_capture/devices.py`: finds V4L2 devices, ALSA devices, the current signal mode and the VA encoders
+- `video_capture/engine.py`: GStreamer pipeline (preview, analysis, monitor, and a recording branch attached on demand)
+- `video_capture/detector.py`: end-of-tape logic
+- `video_capture/main_window.py`, `widgets.py`: UI
+
+Tests: `.venv/bin/python -m unittest discover -s tests`
