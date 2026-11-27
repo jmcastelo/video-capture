@@ -2,7 +2,7 @@
 
 One live pipeline runs while previewing:
 
-    v4l2src ─► tee ─┬─► preview (appsink, polled by Qt)
+    v4l2src ─► tee ─┬─► preview (appsink → Qt signal per frame)
                     ├─► analysis (5 fps, 180×144, videoanalyse → luma stats)
                     └─► [recording bin, attached on demand]
     alsasrc ─► level ─► tee ─┬─► monitor (volume → pulsesink)
@@ -72,6 +72,7 @@ class CaptureEngine(QObject):
     levels = Signal(list, list)  # rms dB per channel, peak dB per channel
     analysis = Signal(float, float)  # luma average, luma variance
     preview_state = Signal(bool)  # True when pipeline is running
+    source_lost = Signal()  # capture device failed (e.g. converter changed mode)
     recording_started = Signal(str)
     recording_finished = Signal(str)
     error = Signal(str)
@@ -86,7 +87,6 @@ class CaptureEngine(QObject):
         self._monitor_mute = False
 
         self._bus_timer = QTimer(self, interval=20, timeout=self._poll_bus)
-        self._frame_timer = QTimer(self, interval=10, timeout=self._poll_frame)
         self._finalize_guard = QTimer(self, singleShot=True, timeout=self._finalize_timeout)
 
     # ------------------------------------------------------------------ preview
@@ -118,9 +118,12 @@ class CaptureEngine(QObject):
             f"! video/x-raw,{fmt}width={m.width},height={m.height},"
             f"framerate={m.fps_num}/{m.fps_den} "
             "! tee name=vt allow-not-linked=true "
-            "vt. ! queue leaky=downstream max-size-buffers=3 max-size-bytes=0 max-size-time=0 "
+            # The sink holds each frame until its display time (pipeline latency ≈ 140 ms,
+            # set by audio buffering), so the queue must cover that wait or frames get dropped.
+            "vt. ! queue leaky=downstream max-size-buffers=0 max-size-bytes=0 "
+            "max-size-time=1000000000 "
             "! videoconvert ! video/x-raw,format=BGRx "
-            "! appsink name=preview sync=true max-buffers=1 drop=true "
+            "! appsink name=preview sync=true max-buffers=1 drop=true emit-signals=true "
             "vt. ! queue leaky=downstream max-size-buffers=3 max-size-bytes=0 max-size-time=0 "
             "! videorate drop-only=true ! video/x-raw,framerate=5/1 "
             "! videoscale ! video/x-raw,width=180,height=144 "
@@ -155,9 +158,13 @@ class CaptureEngine(QObject):
         self.pipeline = pipe
         self.source = source
         self._appsink = pipe.get_by_name("preview")
+        self._appsink.connect("new-sample", self._on_new_sample)
         self._vtee = pipe.get_by_name("vt")
         self._atee = pipe.get_by_name("at")
         self._bus = pipe.get_bus()
+        # Remember the newest video timestamp; recording uses it as its zero point.
+        self._last_vpts = None
+        self._vtee.get_static_pad("sink").add_probe(Gst.PadProbeType.BUFFER, self._track_vpts)
 
         if pipe.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
             self._poll_bus()  # surface the error message
@@ -165,7 +172,6 @@ class CaptureEngine(QObject):
             self.error.emit("Could not start capture (device busy or no signal?)")
             return False
         self._bus_timer.start()
-        self._frame_timer.start()
         self.preview_state.emit(True)
         return True
 
@@ -180,7 +186,6 @@ class CaptureEngine(QObject):
 
     def _destroy_pipeline(self) -> None:
         self._bus_timer.stop()
-        self._frame_timer.stop()
         if self.pipeline:
             self.pipeline.set_state(Gst.State.NULL)
         self.pipeline = None
@@ -201,7 +206,7 @@ class CaptureEngine(QObject):
         fps = self.source.mode.fps_num // max(1, self.source.mode.fps_den)
         enc = cfg.encoder
         if cfg.audio_codec == "flac":
-            aenc = "flacenc ! flacparse"
+            aenc = "flacenc"  # no flacparse: it mis-timestamps the final short frame
         else:
             aenc = f"avenc_aac bitrate={cfg.aac_bitrate} ! aacparse"
         desc = (
@@ -228,13 +233,20 @@ class CaptureEngine(QObject):
             links.append((self._atee, "aq"))
 
         self.pipeline.add(rbin)
+        # Zero point = newest video timestamp seen by the tee. Every frame that reaches the
+        # recording branch after linking is at or after it, so the first frame (a keyframe)
+        # is never negative and dropped. Set before linking so the sticky SEGMENT carries it.
+        zero = self._last_vpts
+        if zero is None:
+            zero = self.pipeline.get_clock().get_time() - self.pipeline.get_base_time()
         pairs = []
         for tee, qname in links:
             ghost = Gst.GhostPad.new(f"{qname}_sink", rbin.get_by_name(qname).get_static_pad("sink"))
             rbin.add_pad(ghost)
+            ghost.set_offset(-zero)
             tpad = tee.request_pad_simple("src_%u")
             pairs.append((tee, tpad, ghost))
-        self._install_start_probes(pairs)
+        self._hold_audio_until_video(pairs)
         if not rbin.sync_state_with_parent():
             self.pipeline.remove(rbin)
             self.error.emit("Recording branch failed to start")
@@ -247,43 +259,28 @@ class CaptureEngine(QObject):
         self.recording_started.emit(cfg.path)
         return True
 
+    def _track_vpts(self, _pad, info) -> Gst.PadProbeReturn:
+        buf = info.get_buffer()
+        if buf is not None and buf.pts != Gst.CLOCK_TIME_NONE:
+            self._last_vpts = buf.pts
+        return Gst.PadProbeReturn.OK
+
     @staticmethod
-    def _install_start_probes(pairs) -> None:
-        """Make the file start at zero, beginning with the first video frame.
+    def _hold_audio_until_video(pairs) -> None:
+        """Drop audio until the first video frame enters the recording, so both start together."""
+        started = {"video": False}
+        (_vt, vpad, _vg), *audio = pairs
 
-        The timestamp offset is taken from the first video buffer that enters the recording
-        branch (so the encoder's first frame, a keyframe, is never clipped as negative), and
-        audio is dropped until that moment so both streams start together.
-        """
-        start = {"pts": None}
-        (_vt, vpad, vghost), *audio = pairs
-
-        def resend_segment(tpad, ghost):
-            # A pad offset only takes effect through the SEGMENT event; the sticky one may
-            # already have gone downstream, so push it again (the ghost pad applies the offset).
-            ev = tpad.get_sticky_event(Gst.EventType.SEGMENT, 0)
-            if ev is not None:
-                ghost.send_event(ev)
-
-        def on_video(pad, info):
-            buf = info.get_buffer()
-            if buf is None or buf.pts == Gst.CLOCK_TIME_NONE:
-                return Gst.PadProbeReturn.PASS
-            for _tee, _tpad, g in pairs:
-                g.set_offset(-buf.pts)
-            start["pts"] = buf.pts
-            resend_segment(pad, vghost)
+        def on_video(_pad, _info):
+            started["video"] = True
             return Gst.PadProbeReturn.REMOVE
 
-        def on_audio(pad, info, ghost):
-            if start["pts"] is None:
-                return Gst.PadProbeReturn.DROP
-            resend_segment(pad, ghost)
-            return Gst.PadProbeReturn.REMOVE
+        def on_audio(_pad, _info):
+            return Gst.PadProbeReturn.REMOVE if started["video"] else Gst.PadProbeReturn.DROP
 
         vpad.add_probe(Gst.PadProbeType.BUFFER, on_video)
-        for _at, apad, aghost in audio:
-            apad.add_probe(Gst.PadProbeType.BUFFER, on_audio, aghost)
+        for _at, apad, _ag in audio:
+            apad.add_probe(Gst.PadProbeType.BUFFER, on_audio)
 
     def stop_recording(self) -> None:
         if not self._rec or self._rec["detached"]:
@@ -324,6 +321,7 @@ class CaptureEngine(QObject):
         if self._teardown_after_finalize:
             self._teardown_after_finalize = False
             self.stop()
+            self.source_lost.emit()
 
     def _finalize_timeout(self) -> None:
         if self._rec:
@@ -341,23 +339,23 @@ class CaptureEngine(QObject):
 
     # ------------------------------------------------------------------ polling
 
-    def _poll_frame(self) -> None:
-        if not self._appsink:
-            return
-        sample = self._appsink.try_pull_sample(0)
+    def _on_new_sample(self, sink) -> Gst.FlowReturn:
+        """Runs in a GStreamer streaming thread; the Qt signal is queued to the GUI thread."""
+        sample = sink.try_pull_sample(0)
         if sample is None:
-            return
+            return Gst.FlowReturn.OK
         caps = sample.get_caps().get_structure(0)
         w, h = caps.get_value("width"), caps.get_value("height")
         buf = sample.get_buffer()
         ok, info = buf.map(Gst.MapFlags.READ)
         if not ok:
-            return
+            return Gst.FlowReturn.OK
         try:
             img = QImage(info.data, w, h, w * 4, QImage.Format.Format_RGB32).copy()
         finally:
             buf.unmap(info)
         self.frame_ready.emit(img)
+        return Gst.FlowReturn.OK
 
     def _poll_bus(self) -> None:
         while self._bus:
@@ -390,11 +388,13 @@ class CaptureEngine(QObject):
                 self._finalize_recording()
             elif self._rec:
                 # Source lost (e.g. converter switched mode): save what we have, then stop.
-                self._teardown_after_finalize = True
-                self.stop_recording()
-            else:
+                if not self._teardown_after_finalize:
+                    self._teardown_after_finalize = True
+                    self.stop_recording()
+            elif self.pipeline:
                 self._destroy_pipeline()
                 self.preview_state.emit(False)
+                self.source_lost.emit()
         elif t == Gst.MessageType.WARNING:
             err, _dbg = msg.parse_warning()
             src = msg.src.get_name() if msg.src else "?"

@@ -6,6 +6,7 @@ import datetime as dt
 import re
 import shutil
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from fractions import Fraction
 from pathlib import Path
 
@@ -64,6 +65,11 @@ class MainWindow(QMainWindow):
         self._close_after_finalize = False
         self._last_audio_db = -100.0
         self._last_luma = (0.0, 0.0)
+        self._reconnecting = False
+        self._probe_pool = ThreadPoolExecutor(max_workers=1)
+        self._probe_job: tuple[Future, str] | None = None
+        self._reconnect_timer = QTimer(self, singleShot=True, timeout=self._try_reconnect)
+        self._probe_poll = QTimer(self, interval=100, timeout=self._check_reconnect_probe)
 
         self._build_ui()
         self._connect()
@@ -239,11 +245,12 @@ class MainWindow(QMainWindow):
         e.recording_started.connect(self._on_rec_started)
         e.recording_finished.connect(self._on_rec_finished)
         e.error.connect(self._on_error)
+        e.source_lost.connect(self._on_source_lost)
 
         self.btn_preview.clicked.connect(self._toggle_preview)
         self.btn_record.clicked.connect(self.start_recording)
         self.btn_stop.clicked.connect(self.stop_recording)
-        self.btn_refresh.clicked.connect(lambda: self.refresh_devices(start=self.engine.running))
+        self.btn_refresh.clicked.connect(self._manual_refresh)
         self.btn_browse.clicked.connect(self._browse)
         self.cb_video.activated.connect(lambda _: self._restart_preview(reprobe=True))
         self.cb_audio.activated.connect(lambda _: self._restart_preview())
@@ -382,6 +389,7 @@ class MainWindow(QMainWindow):
         return ok
 
     def _toggle_preview(self, checked: bool) -> None:
+        self._cancel_reconnect()
         if checked:
             self.start_preview()
         elif self.engine.recording:
@@ -418,6 +426,54 @@ class MainWindow(QMainWindow):
             self.video.clear("Preview stopped")
             self.meter.reset()
         self._update_buttons()
+
+    # -------------------------------------------------------- auto-reconnect
+
+    def _manual_refresh(self) -> None:
+        resume = self.engine.running or self._reconnecting
+        self._cancel_reconnect()
+        self.refresh_devices(start=resume)
+
+    def _on_source_lost(self) -> None:
+        """The capture device failed (typically the converter changed mode and the Cam Link
+        re-connected). Wait for a signal and resume the preview."""
+        self._reconnecting = True
+        self.video.clear("Signal lost — reconnecting…")
+        self.lbl_mode.setText("Reconnecting…")
+        self._reconnect_timer.start(1500)
+
+    def _cancel_reconnect(self) -> None:
+        self._reconnecting = False
+        self._reconnect_timer.stop()
+        self._probe_poll.stop()
+        self._probe_job = None
+
+    def _try_reconnect(self) -> None:
+        if not self._reconnecting or self.engine.running:
+            return
+        devs = devices.list_video_devices()
+        want = self.cb_video.currentData()
+        path = want if any(d.path == want for d in devs) else (devs[0].path if devs else None)
+        if path is None:
+            self._reconnect_timer.start(1500)
+            return
+        self._probe_job = (self._probe_pool.submit(devices.probe_mode, path), path)
+        self._probe_poll.start()
+
+    def _check_reconnect_probe(self) -> None:
+        if not self._probe_job or not self._probe_job[0].done():
+            return
+        self._probe_poll.stop()
+        fut, _path = self._probe_job
+        self._probe_job = None
+        if not self._reconnecting:
+            return
+        if fut.result() is None:
+            self._reconnect_timer.start(2000)  # no signal yet
+            return
+        self._reconnecting = False
+        self.statusBar().showMessage("Signal back — preview resumed", 5000)
+        self.refresh_devices(start=True)
 
     # ------------------------------------------------------------ recording
 
@@ -585,6 +641,8 @@ class MainWindow(QMainWindow):
                 self.stop_recording()
             ev.ignore()
             return
+        self._cancel_reconnect()
         self._save_settings()
         self.engine.stop()
+        self._probe_pool.shutdown(wait=False, cancel_futures=True)
         ev.accept()
