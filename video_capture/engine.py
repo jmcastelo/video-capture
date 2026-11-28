@@ -72,9 +72,9 @@ class CaptureEngine(QObject):
     levels = Signal(list, list)  # rms dB per channel, peak dB per channel
     analysis = Signal(float, float)  # luma average, luma variance
     preview_state = Signal(bool)  # True when pipeline is running
-    source_lost = Signal()  # capture device failed (e.g. converter changed mode)
+    source_lost = Signal(bool)  # capture device failed; True if it interrupted a recording
     recording_started = Signal(str)
-    recording_finished = Signal(str)
+    recording_finished = Signal(str, bool)  # path, interrupted by source loss
     error = Signal(str)
 
     def __init__(self, parent=None):
@@ -211,6 +211,9 @@ class CaptureEngine(QObject):
             aenc = f"avenc_aac bitrate={cfg.aac_bitrate} ! aacparse"
         desc = (
             "queue name=vq max-size-time=3000000000 max-size-buffers=0 max-size-bytes=0 "
+            # The Cam Link sends bursts of frames (2–3 ms apart) after signal glitches and
+            # sometimes skips a few; videorate makes the file constant frame rate.
+            "! videorate skip-to-first=true "
             "! vapostproc ! video/x-raw(memory:VAMemory),format=NV12 "
             f"! {enc.element} name=venc rate-control=cqp qpi={cfg.qp} qpp={cfg.qp} qpb={cfg.qp} "
             f"key-int-max={max(1, 2 * fps)} ! {enc.parser} ! mux. "
@@ -317,11 +320,11 @@ class CaptureEngine(QObject):
             tee.release_request_pad(tpad)
         if rec["title"]:
             set_mkv_title(rec["path"], rec["title"])
-        self.recording_finished.emit(rec["path"])
+        self.recording_finished.emit(rec["path"], self._teardown_after_finalize)
         if self._teardown_after_finalize:
             self._teardown_after_finalize = False
             self.stop()
-            self.source_lost.emit()
+            self.source_lost.emit(True)
 
     def _finalize_timeout(self) -> None:
         if self._rec:
@@ -394,7 +397,7 @@ class CaptureEngine(QObject):
             elif self.pipeline:
                 self._destroy_pipeline()
                 self.preview_state.emit(False)
-                self.source_lost.emit()
+                self.source_lost.emit(False)
         elif t == Gst.MessageType.WARNING:
             err, _dbg = msg.parse_warning()
             src = msg.src.get_name() if msg.src else "?"

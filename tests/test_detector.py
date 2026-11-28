@@ -51,6 +51,20 @@ class DetectorTest(unittest.TestCase):
         d.update_video(31, 0.0)
         self.assertEqual(d.blank_for(31), 0.0)
 
+    def test_resume_after_dropout(self):
+        d = self.make()
+        d.update_video(0, 0.04)
+        for t in range(10, 25):  # blank before the dropout
+            d.update_video(t, 0.0)
+            d.update_audio(t, -80)
+        d.resume()  # reconnected at t=50: the gap must not count as blank
+        self.assertTrue(d.armed)
+        self.assertFalse(d.is_end(50))
+        for t in range(50, 81):
+            d.update_video(t, 0.0)
+            d.update_audio(t, -80)
+        self.assertTrue(d.is_end(80))
+
 
 class NameTest(unittest.TestCase):
     def test_safe_name(self):

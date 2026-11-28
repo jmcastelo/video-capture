@@ -29,6 +29,11 @@ class EndOfTapeDetector:
         self._flat_since: float | None = None
         self._silent_since: float | None = None
 
+    def resume(self) -> None:
+        """Continue after a capture dropout: stay armed, but time blankness afresh."""
+        self._flat_since = None
+        self._silent_since = None
+
     def update_video(self, t: float, variance: float) -> None:
         if variance < self.settings.flat_variance:
             if self._flat_since is None:

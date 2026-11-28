@@ -21,10 +21,12 @@ from PySide6.QtWidgets import (
 from . import devices
 from .detector import DetectorSettings, EndOfTapeDetector
 from .engine import CaptureEngine, RecordConfig, SourceConfig
+from .joiner import PartJoiner
 from .widgets import LevelMeter, VideoWidget
 
 ASPECTS = [("4:3", Fraction(4, 3)), ("16:9", Fraction(16, 9)), ("Square pixels", Fraction(0))]
 LOW_DISK_BYTES = 5 * 1024**3
+RESUME_GIVE_UP_MS = 5 * 60 * 1000  # stop waiting for the signal to come back after this
 
 
 def fit_to_contents(*widgets: QWidget) -> None:
@@ -81,6 +83,17 @@ class MainWindow(QMainWindow):
         self._last_audio_db = -100.0
         self._last_luma = (0.0, 0.0)
         self._reconnecting = False
+        # A recording "session" spans several part files when the source drops out mid-tape;
+        # they are joined into one file when the session ends.
+        self._session_t0: float | None = None  # None once the user stopped (no resuming)
+        self._parts: list[Path] = []
+        self._resume_pending = False
+        self._resume_timer = QTimer(self, singleShot=True, timeout=self._resume_recording)
+        self._give_up_timer = QTimer(self, singleShot=True, timeout=self._give_up_resume)
+        self._joiner = PartJoiner(self)
+        self._joiner.progress.connect(lambda f: setattr(self, "_join_frac", f))
+        self._joiner.finished.connect(self._on_join_finished)
+        self._join_frac = 0.0
         self._probe_pool = ThreadPoolExecutor(max_workers=1)
         self._probe_job: tuple[Future, str] | None = None
         self._reconnect_timer = QTimer(self, singleShot=True, timeout=self._try_reconnect)
@@ -427,6 +440,7 @@ class MainWindow(QMainWindow):
 
     def _toggle_preview(self, checked: bool) -> None:
         self._cancel_reconnect()
+        self._end_session()
         if checked:
             self.start_preview()
         elif self.engine.recording:
@@ -471,11 +485,18 @@ class MainWindow(QMainWindow):
         self._cancel_reconnect()
         self.refresh_devices(start=resume)
 
-    def _on_source_lost(self) -> None:
-        """The capture device failed (typically the converter changed mode and the Cam Link
-        re-connected). Wait for a signal and resume the preview."""
+    def _on_source_lost(self, interrupted_recording: bool) -> None:
+        """The capture device failed (the Cam Link re-connects on USB when its HDMI input
+        glitches). Wait for a signal and resume the preview — and the recording, if one
+        was running, into a new file."""
+        self._resume_timer.stop()
+        if interrupted_recording and self._session_t0 is not None:
+            self._resume_pending = True
+            self._give_up_timer.start(RESUME_GIVE_UP_MS)
         self._reconnecting = True
-        self.video.clear("Signal lost — reconnecting…")
+        self.video.clear("Signal lost — reconnecting…"
+                         + ("\nThe recording will resume" if self._resume_pending else ""))
+        self._update_buttons()
         self.lbl_mode.setText("Reconnecting…")
         self._reconnect_timer.start(1500)
 
@@ -511,6 +532,50 @@ class MainWindow(QMainWindow):
         self._reconnecting = False
         self.statusBar().showMessage("Signal back — preview resumed", 5000)
         self.refresh_devices(start=True)
+        if self._resume_pending:
+            # Give the device a moment: it often drops out again right after coming back.
+            self._resume_timer.start(2000)
+
+    def _resume_recording(self) -> None:
+        if not self._resume_pending or self.engine.recording or self._reconnecting:
+            return
+        if not self.engine.running:
+            return  # lost again; _on_source_lost will retry
+        self._resume_pending = False
+        self._give_up_timer.stop()
+        self.start_recording(resume=True)
+        if self.engine.recording:
+            self.statusBar().showMessage("Signal back — recording resumed", 10000)
+        else:
+            self._end_session()
+
+    def _give_up_resume(self) -> None:
+        if self._resume_pending and not self.engine.recording:
+            self.statusBar().showMessage(
+                f"No signal for {RESUME_GIVE_UP_MS // 60000} minutes — recording ended")
+            self._end_session()
+
+    def _end_session(self) -> None:
+        """No more resuming; join the parts recorded so far, if there are several."""
+        self._resume_pending = False
+        self._resume_timer.stop()
+        self._give_up_timer.stop()
+        self._session_t0 = None
+        parts, self._parts = self._parts, []
+        if len(parts) > 1:
+            self._join_frac = 0.0
+            self._joiner.start(parts, self.le_tape.text().strip())
+        self._update_buttons()
+
+    def _on_join_finished(self, ok: bool, message: str) -> None:
+        if ok:
+            self.statusBar().showMessage(message)
+        else:
+            self._on_error(message)
+        self._update_file_label()
+        self._update_buttons()
+        if self._close_after_finalize:
+            self.close()
 
     # ------------------------------------------------------------ recording
 
@@ -523,9 +588,11 @@ class MainWindow(QMainWindow):
         if not self.engine.recording:
             self.lbl_file.setText(self._next_path().name)
 
-    def start_recording(self) -> None:
+    def start_recording(self, resume: bool = False) -> None:
         if self.engine.recording:
             return
+        if not resume:
+            self._end_session()
         if not self.engine.running and not self.start_preview():
             return
         enc = self.cb_encoder.currentData(Qt.ItemDataRole.UserRole + 1)
@@ -538,20 +605,42 @@ class MainWindow(QMainWindow):
         except OSError as e:
             self._on_error(f"Cannot create folder: {e}")
             return
-        if shutil.disk_usage(folder).free < LOW_DISK_BYTES:
+        free = shutil.disk_usage(folder).free
+        if resume and free < 1024**3:
+            self._on_error("Disk almost full — not resuming the recording")
+            return
+        if not resume and free < LOW_DISK_BYTES:
             r = QMessageBox.warning(self, "Low disk space",
                                     f"Less than {fmt_bytes(LOW_DISK_BYTES)} free in {folder}. Record anyway?",
                                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
             if r != QMessageBox.StandardButton.Yes:
                 return
-        path = self._next_path()
+        if resume:
+            first = self._parts[0]
+            path = first.with_name(f"{first.stem}.part{len(self._parts) + 1}.mkv")
+        else:
+            path = self._next_path()
         cfg = RecordConfig(str(path), enc, self.sp_qp.value(), self.cb_acodec.currentData(),
                            self.sp_abr.value() * 1000, self.le_tape.text().strip())
-        self.detector.reset()
-        self.engine.start_recording(cfg)
+        if resume:
+            self.detector.resume()  # stay armed: the dropout may be the end of the tape
+        else:
+            self.detector.reset()
+        if self.engine.start_recording(cfg):
+            self._parts = self._parts + [path] if resume else [path]
+            if self._session_t0 is None:
+                self._session_t0 = time.monotonic()
         self._update_buttons()
 
     def stop_recording(self) -> None:
+        if self._resume_pending and not self.engine.recording:
+            self._end_session()
+            self.statusBar().showMessage("Recording stopped; it will not resume", 5000)
+            return
+        # Keep the parts: they are joined once the last one is finalised (_on_rec_finished).
+        self._resume_pending = False
+        self._resume_timer.stop()
+        self._session_t0 = None
         if self.engine.recording:
             self.btn_stop.setEnabled(False)
             self.lbl_info.setText("Finalising file…")
@@ -566,15 +655,17 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Recording to {path}")
         self._update_buttons()
 
-    def _on_rec_finished(self, path: str) -> None:
+    def _on_rec_finished(self, path: str, interrupted: bool) -> None:
         self.video.recording = False
         p = Path(path)
         size = fmt_bytes(p.stat().st_size) if p.exists() else "?"
         self.statusBar().showMessage(f"Saved {path} ({size})")
         self.lbl_eot.setText("")
+        if not (interrupted and self._session_t0 is not None):
+            self._end_session()  # otherwise _on_source_lost arranges the resume
         self._update_file_label()
         self._update_buttons()
-        if self._close_after_finalize:
+        if self._close_after_finalize and not self._joiner.running:
             self.close()
 
     def _on_error(self, text: str) -> None:
@@ -604,12 +695,17 @@ class MainWindow(QMainWindow):
         if self.engine.running:
             self.lbl_live.setText(f"luma {avg:.2f}, variance {var:.4f}, audio {self._last_audio_db:.0f} dB")
         if not self.engine.recording:
-            if not self.engine.running:
+            if self._joiner.running:
+                self.lbl_info.setText(f"Joining parts into one file… {self._join_frac:.0%}")
+            elif self._resume_pending:
+                self.lbl_info.setText(f"Waiting for signal to resume ({len(self._parts)} part(s) so far)")
+            elif not self.engine.running:
                 self.lbl_info.setText("")
             return
         now = time.monotonic()
-        elapsed = now - self.engine.recording_started_at
-        self.lbl_elapsed.setText(fmt_hms(elapsed))
+        elapsed = now - self.engine.recording_started_at  # this file
+        total = now - (self._session_t0 or self.engine.recording_started_at)  # all parts
+        self.lbl_elapsed.setText(fmt_hms(total))
         path = Path(self.engine.recording_path)
         try:
             size = path.stat().st_size
@@ -624,7 +720,7 @@ class MainWindow(QMainWindow):
             self.lbl_info.setText(info)
 
         limit = QTime(0, 0).secsTo(self.te_limit.time())
-        if limit and elapsed >= limit:
+        if limit and total >= limit:
             self.statusBar().showMessage("Time limit reached — stopping")
             self.stop_recording()
             return
@@ -649,14 +745,16 @@ class MainWindow(QMainWindow):
         running, rec = self.engine.running, self.engine.recording
         self.btn_preview.setChecked(running)
         self.btn_preview.setEnabled(not rec)
-        self.btn_record.setEnabled(not rec and self.cb_encoder.count() > 0)
-        self.btn_stop.setEnabled(rec)
+        pending = self._resume_pending
+        self.btn_record.setEnabled(not rec and not pending and not self._joiner.running
+                                   and self.cb_encoder.count() > 0)
+        self.btn_stop.setEnabled(rec or pending)
         for w in self._source_controls:
             w.setEnabled(not rec)
         for w in self._record_controls:
             w.setEnabled(not rec)
         self.sp_abr.setEnabled(not rec and self.cb_acodec.currentData() == "aac")
-        if not rec:
+        if not rec and not pending and self._session_t0 is None:
             self.lbl_elapsed.setText("00:00:00")
 
     def _browse(self) -> None:
@@ -679,6 +777,12 @@ class MainWindow(QMainWindow):
             ev.ignore()
             return
         self._cancel_reconnect()
+        self._end_session()
+        if self._joiner.running:
+            self._close_after_finalize = True
+            self.statusBar().showMessage("Joining the recording parts — will quit when done")
+            ev.ignore()
+            return
         self._save_settings()
         self.engine.stop()
         self._probe_pool.shutdown(wait=False, cancel_futures=True)

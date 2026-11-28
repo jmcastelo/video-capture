@@ -49,11 +49,22 @@ is never overwritten; a `_2`, `_3`, … suffix is added instead.
   The *Live* readout shows the current values to help with tuning.
 - Recording also stops if free disk space drops below 1 GB.
 
+## Signal dropouts
+
+If the HDMI signal glitches (for example on a worn part of the tape), the Cam Link drops off
+USB and reconnects. The current file is saved and the app waits for the signal to come back.
+It then resumes recording into `<name>.part2.mkv`, `<name>.part3.mkv`, and so on. When the
+recording ends, the parts are joined losslessly into `<name>.mkv` with ffmpeg, and the part
+files are deleted only if the join succeeds. Press **Stop** while it is waiting to end the
+recording there. It gives up after 5 minutes without a signal. Recordings are written at a
+constant 50 fps, because the Cam Link sends bursts of frames after a glitch.
+
 ## Layout
 
 - `video_capture/devices.py`: finds V4L2 devices, ALSA devices, the current signal mode and the VA encoders
 - `video_capture/engine.py`: GStreamer pipeline (preview, analysis, monitor, and a recording branch attached on demand)
 - `video_capture/detector.py`: end-of-tape logic
+- `video_capture/joiner.py`: joins the parts of a recording split by dropouts
 - `video_capture/main_window.py`, `widgets.py`: UI
 
 Tests: `.venv/bin/python -m unittest discover -s tests`
