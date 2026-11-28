@@ -51,6 +51,9 @@ is never overwritten; a `_2`, `_3`, … suffix is added instead.
   Detection only starts after real picture content has appeared, so blank leader at the start
   of a tape doesn't trigger it.
   The *Live* readout shows the current values to help with tuning.
+  With **Trim the blank tail** on (the default), the blank stretch waited through is then cut
+  from the end of the file, losslessly with ffmpeg, keeping 2 s of it. If the trim fails, the
+  file is left as recorded.
 - Recording also stops if free disk space drops below 1 GB.
 
 ## Signal dropouts
@@ -68,7 +71,7 @@ constant 50 fps, because the Cam Link sends bursts of frames after a glitch.
 - `video_capture/devices.py`: finds V4L2 devices, ALSA devices, the current signal mode and the VA encoders
 - `video_capture/engine.py`: GStreamer pipeline (preview, analysis, monitor, and a recording branch attached on demand)
 - `video_capture/detector.py`: end-of-tape logic
-- `video_capture/joiner.py`: joins the parts of a recording split by dropouts
+- `video_capture/joiner.py`: joins the parts of a recording split by dropouts and trims the blank tail
 - `video_capture/main_window.py`, `widgets.py`: UI
 
 Tests: `.venv/bin/python -m unittest discover -s tests`

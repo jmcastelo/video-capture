@@ -1,4 +1,5 @@
-"""Join recording parts (split by capture dropouts) into one file, losslessly, with ffmpeg."""
+"""Join recording parts (split by capture dropouts) into one file and/or trim the blank tail
+left by the end-of-tape auto-stop, losslessly, with ffmpeg."""
 
 from __future__ import annotations
 
@@ -39,9 +40,10 @@ def _span(path: Path) -> tuple[float, float] | None:
 
 
 class PartJoiner(QObject):
-    """Runs `ffmpeg -f concat -c copy` on the parts. The first part is the final path itself;
-    on success the joined file replaces it and the other parts are deleted. On failure all
-    parts are left untouched. (mkvmerge can't append FLAC tracks, hence ffmpeg.)"""
+    """Runs `ffmpeg -f concat -c copy` on the parts (possibly just one, to trim it). The first
+    part is the final path itself; on success the result replaces it and the other parts are
+    deleted. On failure all parts are left untouched. (mkvmerge can't append FLAC tracks,
+    hence ffmpeg.)"""
 
     progress = Signal(float)  # 0..1
     finished = Signal(bool, str)  # ok, message
@@ -50,25 +52,36 @@ class PartJoiner(QObject):
         super().__init__(parent)
         self._proc: QProcess | None = None
         self._job: dict | None = None
+        self.action = ""  # what the running job does, for the status line
 
     @property
     def running(self) -> bool:
         return self._proc is not None
 
-    def start(self, parts: list[Path], title: str = "") -> bool:
-        if self._proc or len(parts) < 2:
+    def start(self, parts: list[Path], title: str = "", trim_last: float | None = None) -> bool:
+        """trim_last: keep only this many seconds of the last part (cut its blank tail)."""
+        if self._proc or not parts:
+            return False
+        spans = [_span(p) for p in parts]
+        last = spans[-1]
+        if trim_last is not None and not (last and 0 < trim_last < last[1] - last[0] - 1):
+            trim_last = None  # nothing worth cutting (or unknown length)
+        if len(parts) < 2 and trim_last is None:
             return False
         if not shutil.which("ffmpeg"):
             self.finished.emit(False, "ffmpeg not found; parts were left as separate files")
             return False
         final = parts[0]
         out = final.with_name(final.stem + ".joining.mkv")
-        spans = [_span(p) for p in parts]
+        lengths = [s[1] - s[0] if s else 0.0 for s in spans]
+        cut = lengths[-1] - trim_last if trim_last is not None else 0.0
         fd, listfile = tempfile.mkstemp(prefix="vhs-join-", suffix=".txt")
         with os.fdopen(fd, "w") as f:
-            for p, span in zip(parts, spans):
+            for i, (p, span) in enumerate(zip(parts, spans)):
                 f.write("file '" + str(p.resolve()).replace("'", "'\\''") + "'\n")
-                if span:
+                if i == len(parts) - 1 and trim_last is not None:
+                    f.write(f"outpoint {span[0] + trim_last:.6f}\n")
+                elif span:
                     # Each part follows the previous one's last packet (of any stream), so no
                     # timestamps overlap at the seams. The default (container duration) can
                     # end before the last video frame does.
@@ -79,8 +92,13 @@ class PartJoiner(QObject):
             args += ["-metadata", f"title={title}"]
         args += ["-progress", "pipe:1", "-nostats", "-y", str(out)]
 
-        self._job = {"parts": parts, "out": out, "list": listfile,
-                     "total": sum(s[1] - s[0] for s in spans if s), "stderr": b""}
+        total = sum(lengths)
+        self._job = {"parts": parts, "out": out, "list": listfile, "total": total - cut,
+                     "keep": (total - cut) / total if total > 0 else 1.0, "cut": cut, "stderr": b""}
+        if len(parts) > 1:
+            self.action = "Joining parts and trimming" if cut else "Joining parts"
+        else:
+            self.action = "Trimming blank tail"
         proc = QProcess(self)
         proc.readyReadStandardOutput.connect(self._on_stdout)
         proc.readyReadStandardError.connect(
@@ -109,13 +127,18 @@ class PartJoiner(QObject):
         self._proc = None
         os.unlink(job["list"])
         parts, out = job["parts"], job["out"]
-        expected = sum(p.stat().st_size for p in parts if p.exists())
-        if code == 0 and out.exists() and out.stat().st_size > 0.95 * expected:
+        expected = sum(p.stat().st_size for p in parts if p.exists()) * job["keep"]
+        if code == 0 and out.exists() and out.stat().st_size > 0.9 * expected:
             os.replace(out, parts[0])
             for p in parts[1:]:
                 p.unlink(missing_ok=True)
-            self.finished.emit(True, f"Joined {len(parts)} parts into {parts[0]}")
+            done = [f"joined {len(parts)} parts"] if len(parts) > 1 else []
+            if job["cut"]:
+                done.append(f"trimmed {job['cut']:.0f} s of blank tail")
+            self.finished.emit(True, f"{parts[0].name}: " + " and ".join(done))
         else:
             out.unlink(missing_ok=True)
             err = job["stderr"].decode(errors="replace").strip().splitlines()[-1:] or [f"exit {code}"]
-            self.finished.emit(False, f"Could not join parts ({err[0]}); they were left as separate files")
+            what = "join parts" if len(parts) > 1 else "trim the blank tail"
+            left = "they were left as separate files" if len(parts) > 1 else "the file was left as recorded"
+            self.finished.emit(False, f"Could not {what} ({err[0]}); {left}")

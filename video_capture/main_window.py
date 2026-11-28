@@ -27,6 +27,7 @@ from .widgets import LevelMeter, VideoWidget
 ASPECTS = [("4:3", Fraction(4, 3)), ("16:9", Fraction(16, 9)), ("Square pixels", Fraction(0))]
 LOW_DISK_BYTES = 5 * 1024**3
 RESUME_GIVE_UP_MS = 5 * 60 * 1000  # stop waiting for the signal to come back after this
+TRIM_KEEP_S = 2.0  # blank seconds left at the end when trimming the auto-stop tail
 
 
 def fit_to_contents(*widgets: QWidget) -> None:
@@ -87,6 +88,7 @@ class MainWindow(QMainWindow):
         # they are joined into one file when the session ends.
         self._session_t0: float | None = None  # None once the user stopped (no resuming)
         self._parts: list[Path] = []
+        self._trim_at: float | None = None  # seconds into the last part where the blank tail starts
         self._resume_pending = False
         self._resume_timer = QTimer(self, singleShot=True, timeout=self._resume_recording)
         self._give_up_timer = QTimer(self, singleShot=True, timeout=self._give_up_resume)
@@ -228,6 +230,11 @@ class MainWindow(QMainWindow):
             "measures about 0.25 (just noise); moving tape content is far higher.")
         self.ck_silence = QCheckBox("…and audio silent")
         self.ck_silence.setChecked(True)
+        self.ck_trim = QCheckBox("Trim the blank tail")
+        self.ck_trim.setChecked(True)
+        self.ck_trim.setToolTip(
+            "After an end-of-tape stop, cut the blank stretch that was waited through "
+            f"(keeping {TRIM_KEEP_S:.0f} s of it), losslessly.")
         self.sp_sil = QDoubleSpinBox(decimals=0, minimum=-90, maximum=-20, value=-50, suffix=" dB")
         self.lbl_live = QLabel("—")
         self.lbl_live.setWordWrap(True)
@@ -241,6 +248,7 @@ class MainWindow(QMainWindow):
         auto.addRow("…or motion <", self.sp_still)
         auto.addRow(self.ck_silence)
         auto.addRow("Silent if below", self.sp_sil)
+        auto.addRow(self.ck_trim)
         auto.addRow("Live", self.lbl_live)
         auto.addRow("", self.lbl_eot)
         g_auto = QGroupBox("Auto-stop")
@@ -337,6 +345,7 @@ class MainWindow(QMainWindow):
         self.sp_flat.setValue(int(s.value("flat_spread", 10)))
         self.sp_still.setValue(float(s.value("still_motion", 1.0)))
         self.ck_silence.setChecked(s.value("need_silence", True, type=bool))
+        self.ck_trim.setChecked(s.value("trim_tail", True, type=bool))
         self.sp_sil.setValue(float(s.value("silence_db", -50)))
         self.volume.setValue(int(s.value("volume", 100)))
         self.mute.setChecked(s.value("mute", False, type=bool))
@@ -358,6 +367,7 @@ class MainWindow(QMainWindow):
         s.setValue("flat_spread", self.sp_flat.value())
         s.setValue("still_motion", self.sp_still.value())
         s.setValue("need_silence", self.ck_silence.isChecked())
+        s.setValue("trim_tail", self.ck_trim.isChecked())
         s.setValue("silence_db", self.sp_sil.value())
         s.setValue("volume", self.volume.value())
         s.setValue("mute", self.mute.isChecked())
@@ -565,15 +575,16 @@ class MainWindow(QMainWindow):
             self._end_session()
 
     def _end_session(self) -> None:
-        """No more resuming; join the parts recorded so far, if there are several."""
+        """No more resuming; join the parts recorded so far and cut the end-of-tape blank tail."""
         self._resume_pending = False
         self._resume_timer.stop()
         self._give_up_timer.stop()
         self._session_t0 = None
         parts, self._parts = self._parts, []
-        if len(parts) > 1:
+        trim, self._trim_at = self._trim_at, None
+        if parts:
             self._join_frac = 0.0
-            self._joiner.start(parts, self.le_tape.text().strip())
+            self._joiner.start(parts, self.le_tape.text().strip(), trim)
         self._update_buttons()
 
     def _on_join_finished(self, ok: bool, message: str) -> None:
@@ -706,7 +717,7 @@ class MainWindow(QMainWindow):
                                   f"audio {self._last_audio_db:.0f} dB")
         if not self.engine.recording:
             if self._joiner.running:
-                self.lbl_info.setText(f"Joining parts into one file… {self._join_frac:.0%}")
+                self.lbl_info.setText(f"{self._joiner.action}… {self._join_frac:.0%}")
             elif self._resume_pending:
                 self.lbl_info.setText(f"Waiting for signal to resume ({len(self._parts)} part(s) so far)")
             elif not self.engine.running:
@@ -744,6 +755,8 @@ class MainWindow(QMainWindow):
                 self.lbl_eot.setText("End-of-tape: armed")
             if self.detector.is_end(now):
                 self.statusBar().showMessage("End of tape detected — stopping")
+                if self.ck_trim.isChecked():
+                    self._trim_at = now - blank - self.engine.recording_started_at + TRIM_KEEP_S
                 self.stop_recording()
         else:
             self.lbl_eot.setText("")
@@ -790,7 +803,7 @@ class MainWindow(QMainWindow):
         self._end_session()
         if self._joiner.running:
             self._close_after_finalize = True
-            self.statusBar().showMessage("Joining the recording parts — will quit when done")
+            self.statusBar().showMessage(f"{self._joiner.action} — will quit when done")
             ev.ignore()
             return
         self._save_settings()
