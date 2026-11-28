@@ -83,6 +83,13 @@ class DetectorTest(unittest.TestCase):
         self.assertTrue(d.is_end(80))
 
 
+    def test_blank_picture_for_autostart(self):
+        d = self.make()
+        self.assertTrue(d.is_blank_picture(2, 12.0))  # flat (idle blue screen)
+        self.assertTrue(d.is_blank_picture(80, 0.3))  # frozen
+        self.assertFalse(d.is_blank_picture(80, 12.0))  # tape playing
+
+
 class PictureStatsTest(unittest.TestCase):
     W, H, STRIDE = 180, 144, 180
 

@@ -39,8 +39,12 @@ Python environment:
 Ctrl+R starts or stops recording. Files are named `YYYY-MM-DD_<tape-label>.mkv`. An existing file
 is never overwritten; a `_2`, `_3`, … suffix is added instead.
 
-## Auto-stop
+## Auto start / stop
 
+- **Auto-start** ("Start when the tape plays"): while the preview runs, start recording once the
+  picture has stopped being blank for 1 s, by the same spread and motion thresholds as the
+  end-of-tape test (for example when Play is pressed and the VCR's idle screen gives way to the
+  tape). It starts one recording and then unchecks itself, so the next tape gets its own name.
 - **Time limit**: stop after HH:MM (`00:00` = off).
 - **End of tape**: stop when the picture has been blank for the hold time (30 s by default) **and**
   the audio is silent. A picture counts as blank when 80 % of its pixels (edges ignored) lie

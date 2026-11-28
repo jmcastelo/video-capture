@@ -27,6 +27,7 @@ from .widgets import LevelMeter, VideoWidget
 ASPECTS = [("4:3", Fraction(4, 3)), ("16:9", Fraction(16, 9)), ("Square pixels", Fraction(0))]
 LOW_DISK_BYTES = 5 * 1024**3
 RESUME_GIVE_UP_MS = 5 * 60 * 1000  # stop waiting for the signal to come back after this
+AUTOSTART_CONFIRM_S = 1.0  # picture must look like tape content this long before auto-starting
 TRIM_KEEP_S = 2.0  # blank seconds left at the end when trimming the auto-stop tail
 
 
@@ -88,6 +89,7 @@ class MainWindow(QMainWindow):
         # they are joined into one file when the session ends.
         self._session_t0: float | None = None  # None once the user stopped (no resuming)
         self._parts: list[Path] = []
+        self._content_since: float | None = None  # for auto-start
         self._trim_at: float | None = None  # seconds into the last part where the blank tail starts
         self._resume_pending = False
         self._resume_timer = QTimer(self, singleShot=True, timeout=self._resume_recording)
@@ -215,6 +217,11 @@ class MainWindow(QMainWindow):
         self.te_limit = QTimeEdit(QTime(0, 0))
         self.te_limit.setDisplayFormat("HH:mm")
         self.te_limit.setToolTip("Stop after this long (00:00 = no limit)")
+        self.ck_autostart = QCheckBox("Start when the tape plays")
+        self.ck_autostart.setToolTip(
+            "Start recording as soon as the picture stops being blank (by the same spread and "
+            "motion thresholds as the end-of-tape test), e.g. when you press Play on the VCR.\n"
+            "It starts one recording, then unchecks itself, so you can set the next tape's name.")
         self.ck_eot = QCheckBox("Stop at end of tape")
         self.ck_eot.setChecked(True)
         self.sp_hold = QSpinBox(minimum=5, maximum=600, value=30, suffix=" s")
@@ -241,6 +248,7 @@ class MainWindow(QMainWindow):
         self.lbl_live.setStyleSheet("color: gray;")
         self.lbl_eot = QLabel("")
         auto = form()
+        auto.addRow(self.ck_autostart)
         auto.addRow("Time limit", self.te_limit)
         auto.addRow(self.ck_eot)
         auto.addRow("Blank for", self.sp_hold)
@@ -251,7 +259,7 @@ class MainWindow(QMainWindow):
         auto.addRow(self.ck_trim)
         auto.addRow("Live", self.lbl_live)
         auto.addRow("", self.lbl_eot)
-        g_auto = QGroupBox("Auto-stop")
+        g_auto = QGroupBox("Auto start / stop")
         g_auto.setLayout(auto)
 
         right = QVBoxLayout()
@@ -702,8 +710,23 @@ class MainWindow(QMainWindow):
 
     def _on_analysis(self, avg: float, spread: int, motion: float) -> None:
         self._last_luma = (avg, spread, motion)
+        now = time.monotonic()
         if self.engine.recording:
-            self.detector.update_video(time.monotonic(), spread, motion)
+            self.detector.update_video(now, spread, motion)
+        elif self._autostart_waiting() and not self.detector.is_blank_picture(spread, motion):
+            if self._content_since is None:
+                self._content_since = now
+            elif now - self._content_since >= AUTOSTART_CONFIRM_S:
+                self._content_since = None
+                self.ck_autostart.setChecked(False)  # one recording per arming
+                self.statusBar().showMessage("Tape started playing — recording")
+                self.start_recording()
+            return
+        self._content_since = None
+
+    def _autostart_waiting(self) -> bool:
+        return (self.ck_autostart.isChecked() and self.engine.running and not self.engine.recording
+                and not self._resume_pending and not self._joiner.running)
 
     def _update_detector(self) -> None:
         self.detector.settings = DetectorSettings(
@@ -722,6 +745,8 @@ class MainWindow(QMainWindow):
                 self.lbl_info.setText(f"Waiting for signal to resume ({len(self._parts)} part(s) so far)")
             elif not self.engine.running:
                 self.lbl_info.setText("")
+            self.lbl_eot.setText("Auto-start: waiting for the tape to play"
+                                 if self._autostart_waiting() else "")
             return
         now = time.monotonic()
         elapsed = now - self.engine.recording_started_at  # this file

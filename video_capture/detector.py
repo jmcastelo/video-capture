@@ -35,10 +35,13 @@ class EndOfTapeDetector:
         self._flat_since = None
         self._silent_since = None
 
+    def is_blank_picture(self, spread: float, motion: float = 255.0) -> bool:
+        """Blank = flat (one colour, maybe with a little text) or still (frozen: an idle/menu
+        screen that isn't flat)."""
+        return spread < self.settings.flat_spread or motion < self.settings.still_motion
+
     def update_video(self, t: float, spread: float, motion: float = 255.0) -> None:
-        """The picture is blank if it is flat (one colour, maybe with a little text) or still
-        (frozen: an idle/menu screen that isn't flat)."""
-        if spread < self.settings.flat_spread or motion < self.settings.still_motion:
+        if self.is_blank_picture(spread, motion):
             if self._flat_since is None:
                 self._flat_since = t
         else:
