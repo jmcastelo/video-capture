@@ -81,7 +81,7 @@ class MainWindow(QMainWindow):
         self.mode: devices.VideoMode | None = None
         self._close_after_finalize = False
         self._last_audio_db = -100.0
-        self._last_luma = (0.0, 0.0)
+        self._last_luma = (0.0, 0, 0.0)
         self._reconnecting = False
         # A recording "session" spans several part files when the source drops out mid-tape;
         # they are joined into one file when the session ends.
@@ -216,10 +216,16 @@ class MainWindow(QMainWindow):
         self.ck_eot = QCheckBox("Stop at end of tape")
         self.ck_eot.setChecked(True)
         self.sp_hold = QSpinBox(minimum=5, maximum=600, value=30, suffix=" s")
-        self.sp_var = QDoubleSpinBox(decimals=4, minimum=0.0001, maximum=0.05, value=0.002,
-                                     singleStep=0.0005)
-        self.sp_var.setToolTip("A picture with luma variance below this counts as blank. "
-                               "Tape content is typically 0.02–0.06, a blue screen 0.")
+        self.sp_flat = QSpinBox(minimum=1, maximum=60, value=10)
+        self.sp_flat.setToolTip(
+            "A picture counts as blank when most of it (80 % of the pixels, edges ignored) lies "
+            "within this many brightness levels (0–255).\nA blue or black screen, even with the "
+            "VCR's menu text on it, is 0–3; tape content is mostly above 40.")
+        self.sp_still = QDoubleSpinBox(decimals=1, minimum=0.1, maximum=5.0, value=1.0, singleStep=0.1)
+        self.sp_still.setToolTip(
+            "A picture also counts as blank when it is frozen: the average brightness change "
+            "between frames (0–255 levels, 5 per second) is below this.\nThe VCR's idle screen "
+            "measures about 0.25 (just noise); moving tape content is far higher.")
         self.ck_silence = QCheckBox("…and audio silent")
         self.ck_silence.setChecked(True)
         self.sp_sil = QDoubleSpinBox(decimals=0, minimum=-90, maximum=-20, value=-50, suffix=" dB")
@@ -231,7 +237,8 @@ class MainWindow(QMainWindow):
         auto.addRow("Time limit", self.te_limit)
         auto.addRow(self.ck_eot)
         auto.addRow("Blank for", self.sp_hold)
-        auto.addRow("Blank if variance <", self.sp_var)
+        auto.addRow("Blank if spread <", self.sp_flat)
+        auto.addRow("…or motion <", self.sp_still)
         auto.addRow(self.ck_silence)
         auto.addRow("Silent if below", self.sp_sil)
         auto.addRow("Live", self.lbl_live)
@@ -254,7 +261,7 @@ class MainWindow(QMainWindow):
         fit_to_contents(
             self.btn_preview, self.btn_record, self.btn_stop, self.btn_refresh, self.btn_browse,
             self.cb_video, self.cb_audio, self.cb_aspect, self.cb_encoder, self.cb_acodec,
-            self.sp_qp, self.sp_abr, self.te_limit, self.sp_hold, self.sp_var, self.sp_sil,
+            self.sp_qp, self.sp_abr, self.te_limit, self.sp_hold, self.sp_flat, self.sp_still, self.sp_sil,
         )
         self._fit_side_panel()
 
@@ -311,7 +318,7 @@ class MainWindow(QMainWindow):
                                              and not self.engine.recording))
         for w in (self.le_folder, self.le_tape):
             w.textChanged.connect(self._update_file_label)
-        for w in (self.sp_hold, self.sp_var, self.sp_sil):
+        for w in (self.sp_hold, self.sp_flat, self.sp_still, self.sp_sil):
             w.valueChanged.connect(self._update_detector)
         self.ck_silence.toggled.connect(self._update_detector)
         self._update_buttons()
@@ -327,7 +334,8 @@ class MainWindow(QMainWindow):
         self.cb_aspect.setCurrentIndex(max(0, self.cb_aspect.findText(s.value("aspect", "4:3"))))
         self.ck_eot.setChecked(s.value("eot", True, type=bool))
         self.sp_hold.setValue(int(s.value("hold", 30)))
-        self.sp_var.setValue(float(s.value("flat_var", 0.002)))
+        self.sp_flat.setValue(int(s.value("flat_spread", 10)))
+        self.sp_still.setValue(float(s.value("still_motion", 1.0)))
         self.ck_silence.setChecked(s.value("need_silence", True, type=bool))
         self.sp_sil.setValue(float(s.value("silence_db", -50)))
         self.volume.setValue(int(s.value("volume", 100)))
@@ -347,7 +355,8 @@ class MainWindow(QMainWindow):
         s.setValue("aspect", self.cb_aspect.currentText())
         s.setValue("eot", self.ck_eot.isChecked())
         s.setValue("hold", self.sp_hold.value())
-        s.setValue("flat_var", self.sp_var.value())
+        s.setValue("flat_spread", self.sp_flat.value())
+        s.setValue("still_motion", self.sp_still.value())
         s.setValue("need_silence", self.ck_silence.isChecked())
         s.setValue("silence_db", self.sp_sil.value())
         s.setValue("volume", self.volume.value())
@@ -680,20 +689,21 @@ class MainWindow(QMainWindow):
         if self.engine.recording:
             self.detector.update_audio(time.monotonic(), self._last_audio_db)
 
-    def _on_analysis(self, avg: float, var: float) -> None:
-        self._last_luma = (avg, var)
+    def _on_analysis(self, avg: float, spread: int, motion: float) -> None:
+        self._last_luma = (avg, spread, motion)
         if self.engine.recording:
-            self.detector.update_video(time.monotonic(), var)
+            self.detector.update_video(time.monotonic(), spread, motion)
 
     def _update_detector(self) -> None:
         self.detector.settings = DetectorSettings(
-            hold_seconds=self.sp_hold.value(), flat_variance=self.sp_var.value(),
+            hold_seconds=self.sp_hold.value(), flat_spread=self.sp_flat.value(), still_motion=self.sp_still.value(),
             silence_db=self.sp_sil.value(), require_silence=self.ck_silence.isChecked())
 
     def _update_status(self) -> None:
-        avg, var = self._last_luma
+        avg, spread, motion = self._last_luma
         if self.engine.running:
-            self.lbl_live.setText(f"luma {avg:.2f}, variance {var:.4f}, audio {self._last_audio_db:.0f} dB")
+            self.lbl_live.setText(f"luma {avg:.2f}, spread {spread}, motion {motion:.2f}, "
+                                  f"audio {self._last_audio_db:.0f} dB")
         if not self.engine.recording:
             if self._joiner.running:
                 self.lbl_info.setText(f"Joining parts into one file… {self._join_frac:.0%}")

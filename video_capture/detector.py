@@ -8,13 +8,14 @@ from dataclasses import dataclass
 @dataclass
 class DetectorSettings:
     hold_seconds: float = 30.0
-    flat_variance: float = 0.002  # luma variance (0..1 scale); tape content ~0.03, blue screen 0
+    flat_spread: int = 10  # brightness spread in levels; blue screen (even with OSD text) 0–3, tape content mostly > 40
+    still_motion: float = 1.0  # frame-to-frame change in levels; a frozen picture ~0.25 (noise)
     silence_db: float = -50.0
     require_silence: bool = True
 
 
 class EndOfTapeDetector:
-    """Feed it luma-variance and audio RMS readings with timestamps (seconds).
+    """Feed it picture brightness-spread and audio RMS readings with timestamps (seconds).
 
     It only arms once real content (a non-flat picture) has been seen, so blank leader
     at the start of a tape does not stop the recording.
@@ -34,8 +35,10 @@ class EndOfTapeDetector:
         self._flat_since = None
         self._silent_since = None
 
-    def update_video(self, t: float, variance: float) -> None:
-        if variance < self.settings.flat_variance:
+    def update_video(self, t: float, spread: float, motion: float = 255.0) -> None:
+        """The picture is blank if it is flat (one colour, maybe with a little text) or still
+        (frozen: an idle/menu screen that isn't flat)."""
+        if spread < self.settings.flat_spread or motion < self.settings.still_motion:
             if self._flat_since is None:
                 self._flat_since = t
         else:

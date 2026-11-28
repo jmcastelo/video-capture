@@ -3,7 +3,7 @@
 One live pipeline runs while previewing:
 
     v4l2src ─► tee ─┬─► preview (appsink → Qt signal per frame)
-                    ├─► analysis (5 fps, 180×144, videoanalyse → luma stats)
+                    ├─► analysis (5 fps, 180×144 grey → brightness spread + motion, appsink)
                     └─► [recording bin, attached on demand]
     alsasrc ─► level ─► tee ─┬─► monitor (volume → pulsesink)
                              └─► [recording bin]
@@ -34,6 +34,35 @@ from .devices import Encoder, VideoMode  # noqa: E402
 Gst.init(None)
 
 SECOND = Gst.SECOND
+ANALYSIS_W, ANALYSIS_H = 180, 144
+ANALYSIS_MARGIN = 0.1  # ignore edges: black side bars, head-switching noise at the bottom
+
+
+def inner_area(gray: bytes, w: int, h: int, stride: int) -> bytes:
+    x0, y0 = int(w * ANALYSIS_MARGIN), int(h * ANALYSIS_MARGIN)
+    px = bytearray()
+    for y in range(y0, h - y0):
+        px += gray[y * stride + x0:y * stride + w - x0]
+    return bytes(px)
+
+
+def picture_stats(gray: bytes, w: int, h: int, stride: int) -> tuple[float, int]:
+    """Mean luma (0..1) and spread (90th − 10th percentile, 0..255 levels) of the picture's
+    inner area. A blue/black screen, even with some OSD text on it, has a spread of a few
+    levels; tape content is typically above 40."""
+    return _stats(inner_area(gray, w, h, stride))
+
+
+def _stats(px: bytes) -> tuple[float, int]:
+    s = sorted(px)
+    n = len(s)
+    return sum(s) / n / 255, s[n * 9 // 10] - s[n // 10]
+
+
+def motion(a: bytes, b: bytes) -> float:
+    """Mean absolute brightness change (levels) between two inner areas. A still picture
+    (the VCR's idle screen) measures about 0.25 from analogue noise alone."""
+    return sum(abs(x - y) for x, y in zip(a, b)) / max(1, len(a))
 
 
 @dataclass
@@ -70,7 +99,7 @@ def set_mkv_title(path: str, title: str) -> None:
 class CaptureEngine(QObject):
     frame_ready = Signal(QImage)
     levels = Signal(list, list)  # rms dB per channel, peak dB per channel
-    analysis = Signal(float, float)  # luma average, luma variance
+    analysis = Signal(float, int, float)  # mean luma (0..1), spread, motion (levels; see picture_stats, motion)
     preview_state = Signal(bool)  # True when pipeline is running
     source_lost = Signal(bool)  # capture device failed; True if it interrupted a recording
     recording_started = Signal(str)
@@ -126,9 +155,10 @@ class CaptureEngine(QObject):
             "! appsink name=preview sync=true max-buffers=1 drop=true emit-signals=true "
             "vt. ! queue leaky=downstream max-size-buffers=3 max-size-bytes=0 max-size-time=0 "
             "! videorate drop-only=true ! video/x-raw,framerate=5/1 "
-            "! videoscale ! video/x-raw,width=180,height=144 "
-            "! videoconvert ! video/x-raw,format=I420 "
-            "! videoanalyse name=analyse ! fakesink sync=false async=false "
+            f"! videoscale ! video/x-raw,width={ANALYSIS_W},height={ANALYSIS_H} "
+            "! videoconvert ! video/x-raw,format=GRAY8 "
+            "! appsink name=analysis sync=false async=false max-buffers=2 drop=true "
+            "emit-signals=true "
         )
         if source.audio_device:
             desc += (
@@ -159,6 +189,8 @@ class CaptureEngine(QObject):
         self.source = source
         self._appsink = pipe.get_by_name("preview")
         self._appsink.connect("new-sample", self._on_new_sample)
+        pipe.get_by_name("analysis").connect("new-sample", self._on_analysis_sample)
+        self._prev_analysis: bytes | None = None
         self._vtee = pipe.get_by_name("vt")
         self._atee = pipe.get_by_name("at")
         self._bus = pipe.get_bus()
@@ -360,6 +392,24 @@ class CaptureEngine(QObject):
         self.frame_ready.emit(img)
         return Gst.FlowReturn.OK
 
+    def _on_analysis_sample(self, sink) -> Gst.FlowReturn:
+        sample = sink.try_pull_sample(0)
+        if sample is None:
+            return Gst.FlowReturn.OK
+        buf = sample.get_buffer()
+        ok, info = buf.map(Gst.MapFlags.READ)
+        if not ok:
+            return Gst.FlowReturn.OK
+        try:
+            stride = (ANALYSIS_W + 3) & ~3  # GStreamer pads GRAY8 rows to 4 bytes
+            px = inner_area(bytes(info.data), ANALYSIS_W, ANALYSIS_H, stride)
+        finally:
+            buf.unmap(info)
+        avg, spread = _stats(px)
+        prev, self._prev_analysis = self._prev_analysis, px
+        self.analysis.emit(avg, spread, 255.0 if prev is None else motion(prev, px))
+        return Gst.FlowReturn.OK
+
     def _poll_bus(self) -> None:
         while self._bus:
             msg = self._bus.pop()
@@ -374,8 +424,6 @@ class CaptureEngine(QObject):
             name = s.get_name()
             if name == "level":
                 self.levels.emit(list(s.get_value("rms")), list(s.get_value("peak")))
-            elif name == "GstVideoAnalyse":
-                self.analysis.emit(s.get_value("luma-average"), s.get_value("luma-variance"))
             elif name == "GstBinForwarded":
                 inner = s.get_value("message")
                 if (inner.type == Gst.MessageType.EOS and self._rec

@@ -43,9 +43,13 @@ is never overwritten; a `_2`, `_3`, … suffix is added instead.
 
 - **Time limit**: stop after HH:MM (`00:00` = off).
 - **End of tape**: stop when the picture has been blank for the hold time (30 s by default) **and**
-  the audio is silent. A picture counts as blank when its luma variance is below the threshold;
-  a blue screen is 0 and tape content is typically 0.02–0.06. Detection only starts after
-  real picture content has appeared, so blank leader at the start of a tape doesn't trigger it.
+  the audio is silent. A picture counts as blank when 80 % of its pixels (edges ignored) lie
+  within the *spread* threshold (10 brightness levels by default). The VCR's blue screen, even
+  with its menu text, measures 0–3, and tape content is mostly above 40. A picture also counts
+  as blank when it is frozen: the average change between frames (*motion*) is below the
+  threshold. A frozen idle screen measures about 0.25, which is just analogue noise.
+  Detection only starts after real picture content has appeared, so blank leader at the start
+  of a tape doesn't trigger it.
   The *Live* readout shows the current values to help with tuning.
 - Recording also stops if free disk space drops below 1 GB.
 
