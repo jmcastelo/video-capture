@@ -15,7 +15,7 @@ from PySide6.QtGui import QCloseEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout,
     QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton, QScrollArea, QSlider, QSpinBox,
-    QTimeEdit, QVBoxLayout, QWidget,
+    QSizePolicy, QTimeEdit, QToolButton, QVBoxLayout, QWidget,
 )
 
 from . import devices
@@ -25,6 +25,21 @@ from .widgets import LevelMeter, VideoWidget
 
 ASPECTS = [("4:3", Fraction(4, 3)), ("16:9", Fraction(16, 9)), ("Square pixels", Fraction(0))]
 LOW_DISK_BYTES = 5 * 1024**3
+
+
+def fit_to_contents(*widgets: QWidget) -> None:
+    """Keep widgets at their natural width instead of stretching to fill the row."""
+    for w in widgets:
+        if isinstance(w, QComboBox):
+            w.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        w.setSizePolicy(QSizePolicy.Policy.Fixed, w.sizePolicy().verticalPolicy())
+
+
+def form() -> QFormLayout:
+    f = QFormLayout()
+    # Only fields that want to grow (line edits) expand; fixed-size controls keep their hint.
+    f.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+    return f
 
 
 def safe_name(text: str) -> str:
@@ -133,9 +148,10 @@ class MainWindow(QMainWindow):
         for label, val in ASPECTS:
             self.cb_aspect.addItem(label, val)
         vrow = QHBoxLayout()
-        vrow.addWidget(self.cb_video, 1)
+        vrow.addWidget(self.cb_video)
         vrow.addWidget(self.btn_refresh)
-        src = QFormLayout()
+        vrow.addStretch(1)
+        src = form()
         src.addRow("Video", vrow)
         src.addRow("Signal", self.lbl_mode)
         src.addRow("Audio", self.cb_audio)
@@ -153,7 +169,7 @@ class MainWindow(QMainWindow):
         self.cb_acodec.addItem("AAC", "aac")
         self.cb_acodec.addItem("FLAC (lossless)", "flac")
         self.sp_abr = QSpinBox(minimum=96, maximum=320, value=192, singleStep=32, suffix=" kb/s")
-        enc = QFormLayout()
+        enc = form()
         enc.addRow("GPU", self.lbl_gpu)
         enc.addRow("Video codec", self.cb_encoder)
         enc.addRow("Quality (QP)", self.sp_qp)
@@ -164,8 +180,7 @@ class MainWindow(QMainWindow):
 
         # --- Output
         self.le_folder = QLineEdit(str(Path.home() / "Videos"))
-        self.btn_browse = QPushButton("…")
-        self.btn_browse.setMaximumWidth(32)
+        self.btn_browse = QToolButton(text="…")  # tool button: no minimum text-button width
         frow = QHBoxLayout()
         frow.addWidget(self.le_folder, 1)
         frow.addWidget(self.btn_browse)
@@ -174,7 +189,7 @@ class MainWindow(QMainWindow):
         self.lbl_file = QLabel()
         self.lbl_file.setWordWrap(True)
         self.lbl_file.setStyleSheet("color: gray;")
-        out = QFormLayout()
+        out = form()
         out.addRow("Folder", frow)
         out.addRow("Tape label", self.le_tape)
         out.addRow("File", self.lbl_file)
@@ -196,9 +211,10 @@ class MainWindow(QMainWindow):
         self.ck_silence.setChecked(True)
         self.sp_sil = QDoubleSpinBox(decimals=0, minimum=-90, maximum=-20, value=-50, suffix=" dB")
         self.lbl_live = QLabel("—")
+        self.lbl_live.setWordWrap(True)
         self.lbl_live.setStyleSheet("color: gray;")
         self.lbl_eot = QLabel("")
-        auto = QFormLayout()
+        auto = form()
         auto.addRow("Time limit", self.te_limit)
         auto.addRow(self.ck_eot)
         auto.addRow("Blank for", self.sp_hold)
@@ -219,8 +235,15 @@ class MainWindow(QMainWindow):
         scroll = QScrollArea()
         scroll.setWidget(rwidget)
         scroll.setWidgetResizable(True)
-        scroll.setMinimumWidth(380)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._side_scroll, self._side_panel = scroll, rwidget
+
+        fit_to_contents(
+            self.btn_preview, self.btn_record, self.btn_stop, self.btn_refresh, self.btn_browse,
+            self.cb_video, self.cb_audio, self.cb_aspect, self.cb_encoder, self.cb_acodec,
+            self.sp_qp, self.sp_abr, self.te_limit, self.sp_hold, self.sp_var, self.sp_sil,
+        )
+        self._fit_side_panel()
 
         root = QHBoxLayout()
         root.addLayout(left, 1)
@@ -235,6 +258,19 @@ class MainWindow(QMainWindow):
                                  self.le_folder, self.btn_browse, self.le_tape]
 
         QShortcut(QKeySequence("Ctrl+R"), self, activated=self.toggle_record)
+
+    def _fit_side_panel(self) -> None:
+        """Widen the settings panel so its widest row fits without clipping (combo contents
+        change when devices are refreshed)."""
+        def apply():
+            self._side_panel.layout().invalidate()  # drop size hints cached before the change
+            self._side_panel.layout().activate()
+            bar = self._side_scroll.verticalScrollBar().sizeHint().width()
+            frame = 2 * self._side_scroll.frameWidth()
+            self._side_scroll.setMinimumWidth(self._side_panel.sizeHint().width() + bar + frame)
+
+        apply()
+        QTimer.singleShot(0, apply)  # again once pending layout updates have run
 
     def _connect(self) -> None:
         e = self.engine
@@ -341,6 +377,7 @@ class MainWindow(QMainWindow):
         if not self.cb_encoder.count():
             self._on_error("No VA-API GPU encoders found (is gst-plugin-va installed?)")
         self._probe()
+        self._fit_side_panel()
         if start and self.mode:
             self.start_preview()
         self._update_buttons()
